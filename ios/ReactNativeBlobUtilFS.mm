@@ -11,7 +11,7 @@
 #import "ReactNativeBlobUtilFS.h"
 #import "ReactNativeBlobUtilConst.h"
 #import "ReactNativeBlobUtilFileTransformer.h"
-#import <AssetsLibrary/AssetsLibrary.h>
+#import <Photos/Photos.h>
 
 #import <CommonCrypto/CommonDigest.h>
 
@@ -154,7 +154,7 @@ NSMutableDictionary *fileStreams = nil;
            streamId:(NSString *)streamId
           baseModule:(ReactNativeBlobUtil*)baseModule
 {
-    [[self class] getPathFromUri:uri completionHandler:^(NSString *path, ALAssetRepresentation *asset) {
+    [[self class] getPathFromUri:uri completionHandler:^(NSString *path, PHAsset *asset) {
 
         __block int read = 0;
         __block int backoff = tick *1000;
@@ -188,16 +188,52 @@ NSMutableDictionary *fileStreams = nil;
             }
             else if (asset != nil)
             {
-                int cursor = 0;
-                NSError * err;
-                while((read = [asset getBytes:buffer fromOffset:cursor length:bufferSize error:&err]) > 0)
-                {
-                    cursor += read;
-                    [[self class] emitDataChunks:[NSData dataWithBytes:buffer length:read] encoding:encoding streamId:streamId baseModule:baseModule];
-                    if(tick > 0)
-                    {
-                        usleep(backoff);
-                    }
+                // For PHAsset, fetch image or video data and stream it in chunks
+                if (asset.mediaType == PHAssetMediaTypeImage) {
+                    PHImageRequestOptions *options = [[PHImageRequestOptions alloc] init];
+                    options.synchronous = YES;
+                    options.networkAccessAllowed = YES;
+                    [[PHImageManager defaultManager] requestImageDataAndOrientationForAsset:asset options:options resultHandler:^(NSData *imageData, NSString *dataUTI, CGImagePropertyOrientation orientation, NSDictionary *info) {
+                        if (imageData) {
+                            NSUInteger totalLength = [imageData length];
+                            NSUInteger offset = 0;
+                            while (offset < totalLength) {
+                                NSUInteger thisChunk = MIN(bufferSize, totalLength - offset);
+                                NSData *chunkData = [imageData subdataWithRange:NSMakeRange(offset, thisChunk)];
+                                [[self class] emitDataChunks:chunkData encoding:encoding streamId:streamId baseModule:baseModule];
+                                offset += thisChunk;
+                                if (tick > 0) {
+                                    usleep(backoff);
+                                }
+                            }
+                        }
+                    }];
+                } else if (asset.mediaType == PHAssetMediaTypeVideo) {
+                    PHVideoRequestOptions *videoOptions = [[PHVideoRequestOptions alloc] init];
+                    videoOptions.networkAccessAllowed = YES;
+                    [[PHImageManager defaultManager] requestAVAssetForVideo:asset options:videoOptions resultHandler:^(AVAsset *avAsset, AVAudioMix *audioMix, NSDictionary *info) {
+                        if ([avAsset isKindOfClass:[AVURLAsset class]]) {
+                            NSURL *url = [(AVURLAsset *)avAsset URL];
+                            NSData *videoData = [NSData dataWithContentsOfURL:url];
+                            if (videoData) {
+                                NSUInteger totalLength = [videoData length];
+                                NSUInteger offset = 0;
+                                while (offset < totalLength) {
+                                    NSUInteger thisChunk = MIN(bufferSize, totalLength - offset);
+                                    NSData *chunkData = [videoData subdataWithRange:NSMakeRange(offset, thisChunk)];
+                                    [[self class] emitDataChunks:chunkData encoding:encoding streamId:streamId baseModule:baseModule];
+                                    offset += thisChunk;
+                                    if (tick > 0) {
+                                        usleep(backoff);
+                                    }
+                                }
+                            }
+                        }
+                    }];
+                } else {
+                    // Not supported asset type
+                    NSDictionary * payload = @{ @"streamId":streamId, @"event": FS_EVENT_ERROR, @"code": @"EUNSUPPORTED", @"detail": @"Only image and video PHAsset are supported for streaming" };
+                    [baseModule emitEventDict:EVENT_FILESYSTEM body:payload];
                 }
             }
             else
@@ -290,7 +326,7 @@ NSMutableDictionary *fileStreams = nil;
 
 + (NSNumber *) writeFileFromFile:(NSString *)src toFile:(NSString *)dest append:(BOOL)append callback:(void(^)(NSString * errMsg, NSNumber *size))callback
 {
-    [[self class] getPathFromUri:src completionHandler:^(NSString *path, ALAssetRepresentation *asset) {
+    [[self class] getPathFromUri:src completionHandler:^(NSString *path, PHAsset *asset) {
         if(path != nil)
         {
             __block NSInputStream * is = [[NSInputStream alloc] initWithFileAtPath:path];
@@ -313,21 +349,39 @@ NSMutableDictionary *fileStreams = nil;
         }
         else if(asset != nil)
         {
-
-            __block NSOutputStream * os = [[NSOutputStream alloc] initToFileAtPath:dest append:append];
-            int read = 0;
-            int cursor = 0;
-            __block long written = 0;
-            uint8_t buffer[10240];
-            [os open];
-            while((read = [asset getBytes:buffer fromOffset:cursor length:10240 error:nil]) > 0)
-            {
-                cursor += read;
-                [os write:buffer maxLength:read];
+            PHImageManager *manager = [PHImageManager defaultManager];
+            if (asset.mediaType == PHAssetMediaTypeImage) {
+                PHImageRequestOptions *options = [[PHImageRequestOptions alloc] init];
+                options.synchronous = YES;
+                options.networkAccessAllowed = YES;
+                [manager requestImageDataAndOrientationForAsset:asset options:options resultHandler:^(NSData *imageData, NSString *dataUTI, CGImagePropertyOrientation orientation, NSDictionary *info) {
+                    if (imageData) {
+                        [imageData writeToFile:dest atomically:YES];
+                        callback(nil, [NSNumber numberWithUnsignedLong:[imageData length]]);
+                    } else {
+                        callback(@"Failed to get image data from PHAsset", nil);
+                    }
+                }];
+            } else if (asset.mediaType == PHAssetMediaTypeVideo) {
+                PHVideoRequestOptions *videoOptions = [[PHVideoRequestOptions alloc] init];
+                videoOptions.networkAccessAllowed = YES;
+                [manager requestAVAssetForVideo:asset options:videoOptions resultHandler:^(AVAsset *avAsset, AVAudioMix *audioMix, NSDictionary *info) {
+                    if ([avAsset isKindOfClass:[AVURLAsset class]]) {
+                        NSURL *url = [(AVURLAsset *)avAsset URL];
+                        NSData *videoData = [NSData dataWithContentsOfURL:url];
+                        if (videoData) {
+                            [videoData writeToFile:dest atomically:YES];
+                            callback(nil, [NSNumber numberWithUnsignedLong:[videoData length]]);
+                        } else {
+                            callback(@"Failed to get video data from PHAsset", nil);
+                        }
+                    } else {
+                        callback(@"Failed to get AVURLAsset from PHAsset", nil);
+                    }
+                }];
+            } else {
+                callback(@"Only image and video PHAsset are supported", nil);
             }
-            __block NSNumber * size = [NSNumber numberWithLong:written];
-            [os close];
-            callback(nil, size);
         }
         else
             callback(@"failed to resolve path", nil);
@@ -496,23 +550,47 @@ NSMutableDictionary *fileStreams = nil;
          transformFile:(BOOL) transformFile
        onComplete:(void (^)(NSData * content, NSString * codeStr, NSString * errMsg))onComplete
 {
-    [[self class] getPathFromUri:path completionHandler:^(NSString *path, ALAssetRepresentation *asset) {
+    [[self class] getPathFromUri:path completionHandler:^(NSString *path, PHAsset *asset) {
         __block NSData * fileContent;
         NSError * err;
         __block Byte * buffer;
         if(asset != nil)
         {
-            int size = asset.size;
-            buffer = (Byte *)malloc(size);
-            [asset getBytes:buffer fromOffset:0 length:asset.size error:&err];
-            if(err != nil)
-            {
-                onComplete(nil, @"EUNSPECIFIED", [err description]);
-                free(buffer);
+            if (asset.mediaType == PHAssetMediaTypeImage) {
+                PHImageRequestOptions *options = [[PHImageRequestOptions alloc] init];
+                options.synchronous = YES;
+                options.networkAccessAllowed = YES;
+                [[PHImageManager defaultManager] requestImageDataAndOrientationForAsset:asset options:options resultHandler:^(NSData *imageData, NSString *dataUTI, CGImagePropertyOrientation orientation, NSDictionary *info) {
+                    if (imageData) {
+                        fileContent = imageData;
+                        onComplete(fileContent, nil, nil);
+                    } else {
+                        onComplete(nil, @"EUNSPECIFIED", @"Failed to get image data from PHAsset");
+                    }
+                }];
+                return;
+            } else if (asset.mediaType == PHAssetMediaTypeVideo) {
+                PHVideoRequestOptions *videoOptions = [[PHVideoRequestOptions alloc] init];
+                videoOptions.networkAccessAllowed = YES;
+                [[PHImageManager defaultManager] requestAVAssetForVideo:asset options:videoOptions resultHandler:^(AVAsset *avAsset, AVAudioMix *audioMix, NSDictionary *info) {
+                    if ([avAsset isKindOfClass:[AVURLAsset class]]) {
+                        NSURL *url = [(AVURLAsset *)avAsset URL];
+                        NSData *videoData = [NSData dataWithContentsOfURL:url];
+                        if (videoData) {
+                            fileContent = videoData;
+                            onComplete(fileContent, nil, nil);
+                        } else {
+                            onComplete(nil, @"EUNSPECIFIED", @"Failed to get video data from PHAsset");
+                        }
+                    } else {
+                        onComplete(nil, @"EUNSPECIFIED", @"Failed to get AVURLAsset from PHAsset");
+                    }
+                }];
+                return;
+            } else {
+                onComplete(nil, @"EUNSUPPORTED", @"Only image and video PHAsset are supported for readFile");
                 return;
             }
-            fileContent = [NSData dataWithBytes:buffer length:size];
-            free(buffer);
         }
         else
         {
@@ -795,7 +873,7 @@ typedef enum {
 
 + (void) exists:(NSString *) path callback:(RCTResponseSenderBlock)callback
 {
-    [[self class] getPathFromUri:path completionHandler:^(NSString *path, ALAssetRepresentation *asset) {
+    [[self class] getPathFromUri:path completionHandler:^(NSString *path, PHAsset *asset) {
         if(path != nil)
         {
             BOOL isDir = NO;
@@ -805,7 +883,12 @@ typedef enum {
         }
         else if(asset != nil)
         {
-            callback(@[@YES, @NO]);
+            // PhotoKit: Only support image assets for existence
+            if ([asset isKindOfClass:[PHAsset class]]) {
+                callback(@[@YES, @NO]);
+            } else {
+                callback(@[@NO, @NO]);
+            }
         }
         else
         {
@@ -886,7 +969,7 @@ typedef enum {
      resolver:(RCTPromiseResolveBlock)resolve
      rejecter:(RCTPromiseRejectBlock)reject
 {
-    [[self class] getPathFromUri:path completionHandler:^(NSString *path, ALAssetRepresentation *asset)
+    [[self class] getPathFromUri:path completionHandler:^(NSString *path, PHAsset *asset)
     {
         if(path != nil)
         {
@@ -945,39 +1028,63 @@ typedef enum {
         }
         else if (asset != nil)
         {
-            long expected = [end longValue] - [start longValue];
-            long read = 0;
-            long chunkRead = 0;
-            NSOutputStream * os = [[NSOutputStream alloc] initToFileAtPath:dest append:NO];
-            [os open];
-            long size = asset.size;
-            long max = MIN(size, [end longValue]);
-
-            while(read < expected) {
-                uint8_t chunk[10240];
-                uint8_t * pointerToChunk = &chunk[0];
-                long chunkSize = 0;
-                if([start longValue] + read + 10240 > max)
-                {
-                    NSLog(@"read chunk %lu", max - read - [start longValue]);
-                    chunkSize = max - read - [start longValue];
-                    chunkRead = [asset getBytes:pointerToChunk fromOffset:[start longValue] + read length:chunkSize error:nil];
+            if ([asset isKindOfClass:[PHAsset class]]) {
+                PHAsset *phAsset = (PHAsset *)asset;
+                PHImageManager *manager = [PHImageManager defaultManager];
+                PHImageRequestOptions *options = [[PHImageRequestOptions alloc] init];
+                options.synchronous = YES;
+                options.networkAccessAllowed = YES;
+                options.version = PHImageRequestOptionsVersionCurrent;
+                if (phAsset.mediaType == PHAssetMediaTypeImage) {
+                    __block NSData *imageData = nil;
+                    dispatch_semaphore_t sema = dispatch_semaphore_create(0);
+                    [manager requestImageDataAndOrientationForAsset:phAsset options:options resultHandler:^(NSData *data, NSString *dataUTI, CGImagePropertyOrientation orientation, NSDictionary *info) {
+                        imageData = data;
+                        dispatch_semaphore_signal(sema);
+                    }];
+                    dispatch_semaphore_wait(sema, DISPATCH_TIME_FOREVER);
+                    if (imageData) {
+                        long expected = [end longValue] - [start longValue];
+                        NSOutputStream *os = [[NSOutputStream alloc] initToFileAtPath:dest append:NO];
+                        [os open];
+                        NSData *slice = [imageData subdataWithRange:NSMakeRange([start longValue], expected)];
+                        [os write:(const uint8_t *)[slice bytes] maxLength:[slice length]];
+                        [os close];
+                        resolve(dest);
+                    } else {
+                        reject(@"EUNSPECIFIED", @"Failed to get image data from asset", nil);
+                        return;
+                    }
+                } else if (phAsset.mediaType == PHAssetMediaTypeVideo) {
+                    __block NSData *videoData = nil;
+                    dispatch_semaphore_t sema = dispatch_semaphore_create(0);
+                    PHVideoRequestOptions *videoOptions = [[PHVideoRequestOptions alloc] init];
+                    videoOptions.networkAccessAllowed = YES;
+                    [manager requestAVAssetForVideo:phAsset options:videoOptions resultHandler:^(AVAsset *avAsset, AVAudioMix *audioMix, NSDictionary *info) {
+                        if ([avAsset isKindOfClass:[AVURLAsset class]]) {
+                            NSURL *url = [(AVURLAsset *)avAsset URL];
+                            videoData = [NSData dataWithContentsOfURL:url];
+                        }
+                        dispatch_semaphore_signal(sema);
+                    }];
+                    dispatch_semaphore_wait(sema, DISPATCH_TIME_FOREVER);
+                    if (videoData) {
+                        long expected = [end longValue] - [start longValue];
+                        NSOutputStream *os = [[NSOutputStream alloc] initToFileAtPath:dest append:NO];
+                        [os open];
+                        NSData *slice = [videoData subdataWithRange:NSMakeRange([start longValue], expected)];
+                        [os write:(const uint8_t *)[slice bytes] maxLength:[slice length]];
+                        [os close];
+                        resolve(dest);
+                    } else {
+                        reject(@"EUNSPECIFIED", @"Failed to get video data from asset", nil);
+                        return;
+                    }
                 }
-                else
-                {
-                    NSLog(@"read chunk %lu", 10240);
-                    chunkSize = 10240;
-                    chunkRead = [asset getBytes:pointerToChunk fromOffset:[start longValue] + read length:chunkSize error:nil];
-                }
-                if( chunkRead <= 0)
-                    break;
-                long remain = expected - read;
-
-                [os write:chunk maxLength:chunkSize];
-                read += chunkRead;
+            } else {
+                reject(@"EUNSPECIFIED", @"Only image asset is supported for slicing", nil);
+                return;
             }
-            [os close];
-            resolve(dest);
         }
         else {
             reject(@"EINVAL", [NSString stringWithFormat: @"Could not resolve URI %@", path ], nil);
@@ -1001,23 +1108,20 @@ typedef enum {
 
 # pragma mark - get absolute path of resource
 
-+ (void) getPathFromUri:(NSString *)uri completionHandler:(void(^)(NSString * path, ALAssetRepresentation *asset)) onComplete
+
++ (void) getPathFromUri:(NSString *)uri completionHandler:(void(^)(NSString * path, PHAsset *asset)) onComplete
 {
-    if([uri hasPrefix:AL_PREFIX])
-    {
-        NSURL *asseturl = [NSURL URLWithString:uri];
-        __block ALAssetsLibrary* assetslibrary = [[ALAssetsLibrary alloc] init];
-        [assetslibrary assetForURL:asseturl
-                       resultBlock:^(ALAsset *asset) {
-                           __block ALAssetRepresentation * present = [asset defaultRepresentation];
-                           onComplete(nil, present);
-                       }
-                      failureBlock:^(NSError *error) {
-                          onComplete(nil, nil);
-                      }];
-    }
-    else
-    {
+    if ([uri hasPrefix:@"ph://"] || [uri hasPrefix:@"assets-library://"]) {
+        NSString *localId = [uri stringByReplacingOccurrencesOfString:@"ph://" withString:@""];
+        localId = [localId stringByReplacingOccurrencesOfString:@"assets-library://" withString:@""];
+        PHFetchResult<PHAsset *> *result = [PHAsset fetchAssetsWithLocalIdentifiers:@[localId] options:nil];
+        PHAsset *asset = result.firstObject;
+        if (asset) {
+            onComplete(nil, asset);
+        } else {
+            onComplete(nil, nil);
+        }
+    } else {
         onComplete([[self class] getPathOfAsset:uri], nil);
     }
 }
@@ -1044,21 +1148,36 @@ typedef enum {
 
 }
 
-+ (void) writeAssetToPath:(ALAssetRepresentation * )rep dest:(NSString *)dest
+
++ (void) writeAssetToPath:(PHAsset *)asset dest:(NSString *)dest
 {
-    int read = 0;
-    int cursor = 0;
-    Byte * buffer = (Byte *)malloc(10240);
-    NSOutputStream * ostream = [[NSOutputStream alloc] initToFileAtPath:dest append:NO];
-    [ostream open];
-    while((read = [rep getBytes:buffer fromOffset:cursor length:10240 error:nil]) > 0)
-    {
-        cursor+=10240;
-        [ostream write:buffer maxLength:read];
+    if (!asset) {
+        return;
     }
-    [ostream close];
-    free(buffer);
-    return;
+    PHImageManager *manager = [PHImageManager defaultManager];
+    PHImageRequestOptions *options = [[PHImageRequestOptions alloc] init];
+    options.synchronous = YES;
+    options.networkAccessAllowed = YES;
+    options.version = PHImageRequestOptionsVersionCurrent;
+    if (asset.mediaType == PHAssetMediaTypeImage) {
+        [manager requestImageDataAndOrientationForAsset:asset options:options resultHandler:^(NSData *imageData, NSString *dataUTI, CGImagePropertyOrientation orientation, NSDictionary *info) {
+            if (imageData) {
+                [imageData writeToFile:dest atomically:YES];
+            }
+        }];
+    } else if (asset.mediaType == PHAssetMediaTypeVideo) {
+        PHVideoRequestOptions *videoOptions = [[PHVideoRequestOptions alloc] init];
+        videoOptions.networkAccessAllowed = YES;
+        [manager requestAVAssetForVideo:asset options:videoOptions resultHandler:^(AVAsset *avAsset, AVAudioMix *audioMix, NSDictionary *info) {
+            if ([avAsset isKindOfClass:[AVURLAsset class]]) {
+                NSURL *url = [(AVURLAsset *)avAsset URL];
+                NSData *videoData = [NSData dataWithContentsOfURL:url];
+                if (videoData) {
+                    [videoData writeToFile:dest atomically:YES];
+                }
+            }
+        }];
+    }
 }
 
 @end

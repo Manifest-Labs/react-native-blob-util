@@ -512,7 +512,7 @@ RCT_EXPORT_METHOD(ls:(NSString *)path resolver:(RCTPromiseResolveBlock)resolve r
 RCT_EXPORT_METHOD(stat:(NSString *)target callback:(RCTResponseSenderBlock) callback)
 {
 
-    [ReactNativeBlobUtilFS getPathFromUri:target completionHandler:^(NSString *path, ALAssetRepresentation *asset) {
+    [ReactNativeBlobUtilFS getPathFromUri:target completionHandler:^(NSString *path, PHAsset *asset) {
         __block NSMutableDictionary * result;
         if(path != nil)
         {
@@ -536,10 +536,35 @@ RCT_EXPORT_METHOD(stat:(NSString *)target callback:(RCTResponseSenderBlock) call
         }
         else if(asset != nil)
         {
-            __block NSNumber * size = [NSNumber numberWithLong:[asset size]];
-            result = [asset metadata];
-            [result setValue:size forKey:@"size"];
-            callback(@[[NSNull null], result]);
+            PHAssetMediaType mediaType = asset.mediaType;
+            __block NSNumber *size = nil;
+            __block NSMutableDictionary *result = [NSMutableDictionary dictionary];
+            PHAssetResource *resource = [[PHAssetResource assetResourcesForAsset:asset] firstObject];
+            if (resource) {
+                long long fileSize = [[resource valueForKey:@"fileSize"] longLongValue];
+                size = [NSNumber numberWithLongLong:fileSize];
+            }
+            result[@"size"] = size ?: [NSNull null];
+            if (mediaType == PHAssetMediaTypeImage) {
+                PHImageRequestOptions *options = [[PHImageRequestOptions alloc] init];
+                options.synchronous = YES;
+                options.networkAccessAllowed = YES;
+                [[PHImageManager defaultManager] requestImageDataAndOrientationForAsset:asset options:options resultHandler:^(NSData *imageData, NSString *dataUTI, CGImagePropertyOrientation orientation, NSDictionary *info) {
+                    if (imageData) {
+                        CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)imageData, NULL);
+                        if (source) {
+                            NSDictionary *metadata = (__bridge_transfer NSDictionary *)CGImageSourceCopyPropertiesAtIndex(source, 0, NULL);
+                            if (metadata) {
+                                result[@"metadata"] = metadata;
+                            }
+                            CFRelease(source);
+                        }
+                    }
+                    callback(@[[NSNull null], result]);
+                }];
+            } else {
+                callback(@[[NSNull null], result]);
+            }
         }
         else
         {
@@ -597,7 +622,7 @@ RCT_EXPORT_METHOD(cp:(NSString*)src toPath:(NSString *)dest callback:(RCTRespons
   callback:(RCTResponseSenderBlock)callback
 {
 //    path = [ReactNativeBlobUtilFS getPathOfAsset:path];
-    [ReactNativeBlobUtilFS getPathFromUri:src completionHandler:^(NSString *path, ALAssetRepresentation *asset) {
+    [ReactNativeBlobUtilFS getPathFromUri:src completionHandler:^(NSString *path, PHAsset *asset) {
         NSError * error = nil;
         if(path == nil)
         {
